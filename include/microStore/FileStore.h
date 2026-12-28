@@ -1019,18 +1019,22 @@ private:
 			_index.erase(oldest);
 		}
 		else {
-			// Bulk path: collect (timestamp, key) pairs, partial-sort, then erase.
-			using KTSPair = std::pair<uint32_t, KeyType>;
-			using KTSAlloc = rebind_alloc<KTSPair>;
-			KTSAlloc kts_alloc(_alloc);
-			std::vector<KTSPair, KTSAlloc> candidates(kts_alloc);
+			// Bulk path: collect index iterators, partial-sort by timestamp, then
+			// erase. Holding iterators rather than copies of the keys matters at
+			// boot on small heaps: the index is already loaded over max_recs, and
+			// if pruning runs out of memory init() fails on every later boot too.
+			// Erasing from an unordered_map only invalidates the erased iterator.
+			using IndexIter = typename IndexMap::iterator;
+			using IterAlloc = rebind_alloc<IndexIter>;
+			IterAlloc iter_alloc(_alloc);
+			std::vector<IndexIter, IterAlloc> candidates(iter_alloc);
 			candidates.reserve(_index.size());
-			for (auto& kv : _index)
-				candidates.push_back(std::make_pair(kv.second.timestamp, kv.first));
+			for (auto it = _index.begin(); it != _index.end(); ++it)
+				candidates.push_back(it);
 			std::partial_sort(candidates.begin(), candidates.begin() + (long)to_evict, candidates.end(),
-				[](const KTSPair& a, const KTSPair& b){ return a.first < b.first; });
+				[](const IndexIter& a, const IndexIter& b){ return a->second.timestamp < b->second.timestamp; });
 			for (size_t i = 0; i < to_evict; i++) {
-				_index.erase(candidates[i].second);
+				_index.erase(candidates[i]);
 			}
 		}
 		// Record(s) evicted so increment _dead_since_compact

@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <iterator>
 #include <map>
+#include <new>
 #include <string>
 
 /* ---- Minimal RAM filesystem (copied from test_iterator) ---- */
@@ -388,6 +389,74 @@ void test_max_recs_pruned_index_persists_across_reboot() {
         TEST_ASSERT_FALSE(reader2.exists("k1"));
         TEST_ASSERT_TRUE(reader2.exists("k2"));
         TEST_ASSERT_TRUE(reader2.exists("k3"));
+    }
+}
+
+// Allocator with a hard byte limit, standing in for the small fixed heap pool
+// used on embedded targets. Throws std::bad_alloc once the limit is exceeded.
+static size_t g_pool_used  = 0;
+static size_t g_pool_limit = SIZE_MAX;
+template <typename T>
+struct LimitedAllocator {
+    using value_type = T;
+    LimitedAllocator() noexcept {}
+    template <class U> LimitedAllocator(const LimitedAllocator<U>&) noexcept {}
+    T* allocate(size_t n) {
+        size_t bytes = n * sizeof(T);
+        if (g_pool_used + bytes > g_pool_limit) throw std::bad_alloc();
+        g_pool_used += bytes;
+        return static_cast<T*>(::operator new(bytes));
+    }
+    void deallocate(T* p, size_t n) noexcept {
+        g_pool_used -= n * sizeof(T);
+        ::operator delete(p);
+    }
+    template <class U> bool operator==(const LimitedAllocator<U>&) const noexcept { return true; }
+    template <class U> bool operator!=(const LimitedAllocator<U>&) const noexcept { return false; }
+};
+
+// The persistent index can hold more keys than max_recs, because evictions done
+// by put() are not written to it. Pruning that excess at boot must not need
+// another copy of every key: on a RAK4631 (632 indexed, max_recs=500) that
+// exhausted the heap, and since nothing was pruned every later boot failed too.
+void test_max_recs_init_prunes_within_limited_memory() {
+    using LimitedStore = microStore::BasicFileStore<LimitedAllocator<uint8_t>>;
+    const uint32_t total = 632, max_recs = 500;
+    reset_ram_fs();
+    microStore::FileSystem fs{new RamFileSystemImpl()};
+    auto make_key = [](uint32_t i) {
+        char k[17]; snprintf(k, sizeof(k), "key-%012u", (unsigned)i); return std::string(k);
+    };
+    {
+        microStore::FileStore writer;
+        writer.init(fs, "test");
+        for (uint32_t i = 0; i < total; i++)
+            writer.put(make_key(i), std::string("v"), 0, 1000 + i);
+    }
+    size_t loaded;
+    {
+        LimitedStore probe;
+        probe.init(fs, "test");
+        TEST_ASSERT_EQUAL(total, probe.size());
+        loaded = g_pool_used;
+    }
+
+    // Room for the loaded index plus one pointer-sized-ish slot per record
+    // (sweep() reserves a vector header each), but not for a copy of each key.
+    g_pool_limit = loaded + total * 32;
+    bool out_of_memory = false;
+    {
+        LimitedStore store;
+        store.set_max_recs(max_recs);
+        try { store.init(fs, "test"); }
+        catch (const std::bad_alloc&) { out_of_memory = true; }
+        g_pool_limit = SIZE_MAX;
+        TEST_ASSERT_FALSE(out_of_memory);
+        TEST_ASSERT_EQUAL(max_recs, store.size());
+        // Exactly the oldest records were evicted.
+        TEST_ASSERT_FALSE(store.exists(make_key(total - max_recs - 1).c_str()));
+        TEST_ASSERT_TRUE(store.exists(make_key(total - max_recs).c_str()));
+        TEST_ASSERT_TRUE(store.exists(make_key(total - 1).c_str()));
     }
 }
 
@@ -1114,6 +1183,7 @@ int runUnityTests(void) {
     RUN_TEST(test_max_recs_init_prunes_oldest);
     RUN_TEST(test_max_recs_pruned_index_persists_across_reboot);
     RUN_TEST(test_max_recs_compact_prunes_oldest);
+    RUN_TEST(test_max_recs_init_prunes_within_limited_memory);
     // Basic CRUD (ported from test_heap_store)
     RUN_TEST(test_file_store_put_get);
     RUN_TEST(test_file_store_overwrite);
